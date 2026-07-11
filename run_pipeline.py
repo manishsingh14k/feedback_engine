@@ -16,14 +16,34 @@ from src.summarizer import ReportingEngine
 # =====================================================================
 
 # YouTube channel handle (e.g. "@MrBeast") or 24-character channel ID (starts with "UC")
-#CHANNEL = "@TinaHuang1"
+# This is YOUR channel — the one the Executive Strategy Report (REPORT_PATH) is about.
+CHANNEL = ""
 
-CHANNEL = "@vaibhavsisinty"
+# Competitor channel handles/IDs to track for the Multi-Channel Feedback Report.
+# Leave empty to only analyze your own channel.
+COMPETITOR_CHANNELS = [
+     "@JeffSu", "@danmartell", "@aiadvantage", "@aiexplained-official", "@mreflow"
+]
+
+# Free-text description of your intended channel niche/angle (e.g. "career advice for non-technical
+# professionals"). Optional — surfaced in the report header and used by the LLM report path to
+# weigh topic relevance. Leave empty to skip.
+CHANNEL_ANGLE = ""
+
 # View count threshold to filter out high-performing videos
-VIEW_THRESHOLD = 500000
+VIEW_THRESHOLD = 100000
 
 # Max number of top-level comments to scrape per qualifying video
 COMMENT_LIMIT = 500
+
+# True: also capture the inline replies YouTube returns with each comment thread (up to ~5 per
+# thread, no extra quota cost) — carries "pile-on"/amplification signal that top-level-only misses.
+INCLUDE_REPLIES = True
+
+# True: fetch YouTube autocomplete suggestions, Google Trends direction, and YouTube search
+# saturation for the top topic keywords before generating the report (adds real attention-signal
+# data to Section A). Autocomplete/Trends need no API key; saturation needs YOUTUBE_API_KEY.
+FETCH_EXTERNAL_SIGNALS = True
 
 # SQLite database file path where scraped comments and classifications are stored
 DB_PATH = "feedback_engine.db"
@@ -39,11 +59,11 @@ MAX_CLASSIFY = 1000
 # False: Skip report generation
 GENERATE_REPORT = True
 
-# Target file path for the generated markdown report
+# Target file path for the generated markdown report (your channel only)
 REPORT_PATH = "report.md"
 
-# Target file path for the generated video-level insights markdown report
-INSIGHTS_PATH = "video_insights.md"
+# Target file path for the generated multi-channel feedback report (your channel + tracked competitors)
+MULTICHANNEL_REPORT_PATH = "multichannel_feedback_report.md"
 
 # True: Enable verbose debug logging to terminal and pipeline.log
 # False: Standard info logging
@@ -95,11 +115,14 @@ def main() -> None:
     print("                YouTube Feedback Engine - Pipeline")
     print("=" * 70 + f"{RESET}")
     print(f"  {BOLD}Channel:{RESET}           {CHANNEL}")
+    print(f"  {BOLD}Competitors:{RESET}       {', '.join(COMPETITOR_CHANNELS) if COMPETITOR_CHANNELS else '(none tracked)'}")
     print(f"  {BOLD}View Threshold:{RESET}    {VIEW_THRESHOLD:,} views")
     print(f"  {BOLD}Comment Limit:{RESET}      {COMMENT_LIMIT} comments per video")
     print(f"  {BOLD}Run Classifier:{RESET}    {'Yes' if CLASSIFY else 'No'}")
     print(f"  {BOLD}Max Classify:{RESET}      {MAX_CLASSIFY} comments per video")
-    print(f"  {BOLD}Generate Report:{RESET}   {'Yes (at ' + REPORT_PATH + ' and ' + INSIGHTS_PATH + ')' if GENERATE_REPORT else 'No'}")
+    print(f"  {BOLD}Generate Report:{RESET}   {'Yes (at ' + REPORT_PATH + ' and ' + MULTICHANNEL_REPORT_PATH + ')' if GENERATE_REPORT else 'No'}")
+    print(f"  {BOLD}Include Replies:{RESET}   {'Yes' if INCLUDE_REPLIES else 'No'}")
+    print(f"  {BOLD}External Signals:{RESET}  {'Yes (autocomplete/trends/saturation)' if FETCH_EXTERNAL_SIGNALS else 'No'}")
     print(f"  {BOLD}SQLite DB Path:{RESET}    {DB_PATH}")
     print("-" * 70)
     
@@ -111,8 +134,8 @@ def main() -> None:
         sys.exit(1)
         
     try:
-        # 1. Initialize and Run Pipeline (Scraping + optional Auto-Classification)
-        print(f"\n{YELLOW}Starting data extraction pipeline...{RESET}")
+        # 1. Initialize and Run Pipeline (Scraping + optional Auto-Classification) for your channel
+        print(f"\n{YELLOW}Starting data extraction pipeline for your channel ({CHANNEL})...{RESET}")
         pipeline = YouTubeExtractionPipeline(api_key=api_key)
         total_comments = pipeline.run(
             channel_input=CHANNEL,
@@ -120,14 +143,30 @@ def main() -> None:
             comment_limit=COMMENT_LIMIT,
             db_path=DB_PATH,
             classify=CLASSIFY,
-            max_classify=MAX_CLASSIFY
+            max_classify=MAX_CLASSIFY,
+            role="own",
+            include_replies=INCLUDE_REPLIES
         )
-        
+
+        # 1b. Run the same extraction pipeline for each tracked competitor channel
+        for competitor in COMPETITOR_CHANNELS:
+            print(f"\n{YELLOW}Starting data extraction pipeline for competitor ({competitor})...{RESET}")
+            total_comments += pipeline.run(
+                channel_input=competitor,
+                view_threshold=VIEW_THRESHOLD,
+                comment_limit=COMMENT_LIMIT,
+                db_path=DB_PATH,
+                classify=CLASSIFY,
+                max_classify=MAX_CLASSIFY,
+                role="competitor",
+                include_replies=INCLUDE_REPLIES
+            )
+
         # 2. Run Independent Report Generation
         if GENERATE_REPORT:
             if total_comments > 0 or os.path.exists(DB_PATH):
-                print(f"\n{YELLOW}Generating executive strategy report...{RESET}")
-                
+                print(f"\n{YELLOW}Generating executive strategy and multi-channel feedback reports...{RESET}")
+
                 # Resolve channel title for the report
                 channel_name = CHANNEL
                 try:
@@ -148,15 +187,21 @@ def main() -> None:
                             conn.close()
                         except Exception:
                             pass
-                
-                engine = ReportingEngine(db_path=DB_PATH)
-                engine.generate_report(channel_name=channel_name, report_path=REPORT_PATH, insights_path=INSIGHTS_PATH)
-                print(f"\n{GREEN}{BOLD}Success! Reports generated at: {REPORT_PATH} and {INSIGHTS_PATH}{RESET}")
+
+                engine = ReportingEngine(db_path=DB_PATH, channel_angle=CHANNEL_ANGLE or None)
+                engine.generate_report(
+                    channel_name=channel_name,
+                    report_path=REPORT_PATH,
+                    multichannel_report_path=MULTICHANNEL_REPORT_PATH,
+                    own_channel_handle=CHANNEL,
+                    fetch_external_signals=FETCH_EXTERNAL_SIGNALS
+                )
+                print(f"\n{GREEN}{BOLD}Success! Reports generated at: {REPORT_PATH} and {MULTICHANNEL_REPORT_PATH}{RESET}")
             else:
                 print(f"\n{YELLOW}No comments scraped and database does not exist. Skipping report.{RESET}")
         else:
             print(f"\n{GREEN}{BOLD}Pipeline run completed successfully!{RESET}")
-            
+
     except Exception as e:
         print(f"\n{RED}{BOLD}Pipeline run failed:{RESET} {e}", file=sys.stderr)
         sys.exit(1)

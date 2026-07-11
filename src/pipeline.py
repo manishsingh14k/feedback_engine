@@ -1,12 +1,13 @@
 import logging
 import sqlite3
 import time
+from datetime import datetime, timezone
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from typing import List, Dict, Any, Tuple, Optional
 
 from src.utils import sanitize_text, format_video_url
-from src.database import save_comments, save_classifications, init_db, save_transcript
+from src.database import save_comments, save_classifications, init_db, save_transcript, save_channel_info, save_videos
 from src.classifier import get_classifier
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -161,14 +162,16 @@ class YouTubeExtractionPipeline:
                     views = int(item["statistics"].get("viewCount", 0))
                     video_id = item["id"]
                     raw_title = item["snippet"]["title"]
-                    
+                    published_at = item["snippet"].get("publishedAt")
+
                     if views >= view_threshold:
                         logger.debug(f"Video '{raw_title[:30]}...' ({video_id}) qualifies with {views:,} views.")
                         high_performing.append({
                             "video_id": video_id,
                             "video_title": sanitize_text(raw_title),
                             "video_url": format_video_url(video_id),
-                            "view_count": views
+                            "view_count": views,
+                            "published_at": published_at
                         })
                     else:
                         logger.debug(f"Video '{raw_title[:30]}...' ({video_id}) filtered out ({views:,} views < {view_threshold:,}).")
@@ -178,46 +181,62 @@ class YouTubeExtractionPipeline:
         logger.info(f"Video statistics filtering complete. {len(high_performing)} / {len(video_ids)} videos qualify.")
         return high_performing
 
-    def scrape_comments_for_video(self, video_id: str, limit: int = 500) -> List[Dict[str, Any]]:
-        """Scrapes top-level comments for a specific video, up to the specified limit."""
-        logger.info(f"Scraping up to {limit} comments for video ID: '{video_id}'...")
+    def scrape_comments_for_video(self, video_id: str, limit: int = 500, include_replies: bool = True) -> List[Dict[str, Any]]:
+        """Scrapes top-level comments for a specific video, up to the specified limit.
+        If include_replies=True, also captures the inline replies YouTube returns alongside each
+        thread (up to ~5 per thread, at no extra quota cost) — these carry the "pile-on" signal
+        ("same here", "+1", "this worked for me too") that top-level-only scraping misses."""
+        logger.info(f"Scraping up to {limit} comments for video ID: '{video_id}' (include_replies={include_replies})...")
         comments = []
+        reply_comments = []
         next_page_token = None
-        
+        part = "snippet,replies" if include_replies else "snippet"
+
         while len(comments) < limit:
             max_results = min(100, limit - len(comments))
             logger.debug(f"CommentThreads API: Requesting next {max_results} comments (next_page_token={next_page_token}).")
             try:
                 res = self.youtube.commentThreads().list(
                     videoId=video_id,
-                    part="snippet",
+                    part=part,
                     textFormat="plainText",
                     maxResults=max_results,
                     pageToken=next_page_token
                 ).execute()
-                
+
                 items = res.get("items", [])
                 if not items:
                     logger.debug("CommentThreads API: No comments returned. Ending pagination loop.")
                     break
-                    
+
                 for item in items:
                     snippet = item["snippet"]["topLevelComment"]["snippet"]
                     comment_id = item["snippet"]["topLevelComment"]["id"]
                     raw_text = snippet.get("textOriginal", "") or snippet.get("textDisplay", "")
                     like_count = int(snippet.get("likeCount", 0))
-                    
+
                     comments.append({
                         "comment_id": comment_id,
                         "comment_text": sanitize_text(raw_text),
                         "like_count": like_count
                     })
-                    
+
+                    if include_replies:
+                        for reply in item.get("replies", {}).get("comments", []):
+                            r_snippet = reply.get("snippet", {})
+                            r_text = r_snippet.get("textOriginal", "") or r_snippet.get("textDisplay", "")
+                            reply_comments.append({
+                                "comment_id": reply["id"],
+                                "comment_text": sanitize_text(r_text),
+                                "like_count": int(r_snippet.get("likeCount", 0)),
+                                "parent_comment_id": comment_id
+                            })
+
                     if len(comments) >= limit:
                         break
-                        
+
                 next_page_token = res.get("nextPageToken")
-                logger.debug(f"CommentThreads API: Retreived {len(comments)} total comments so far...")
+                logger.debug(f"CommentThreads API: Retreived {len(comments)} total comments so far ({len(reply_comments)} replies captured)...")
                 if not next_page_token:
                     logger.debug("CommentThreads API: End of comment page threads reached.")
                     break
@@ -232,101 +251,137 @@ class YouTubeExtractionPipeline:
             except Exception as e:
                 logger.error(f"Unexpected error scraping comments for video {video_id}: {e}", exc_info=True)
                 break
-                
-        logger.info(f"Finished scraping. Total comment threads gathered: {len(comments)}")
-        return comments
 
-    def classify_stored_comments(self, db_path: str = "feedback_engine.db", max_classify_per_video: int = 200) -> int:
-        """
-        Loads comments from SQLite, ranks comments per video by highest likes first,
-        and runs the NLP classifier engine to predict and save classifications.
-        """
-        logger.info(f"Initiating comment classification loop (max_classify_per_video={max_classify_per_video}) on database '{db_path}'...")
+        logger.info(f"Finished scraping. Total top-level comments: {len(comments)}, replies: {len(reply_comments)}")
+        return comments + reply_comments
+
+    def backfill_video_metadata(self, db_path: str = "feedback_engine.db") -> int:
+        """One-shot backfill: fetches `publishedAt` for videos in the `videos` table that are
+        missing it (rows created before publish-date tracking existed, e.g. via the comments-table
+        backfill). Read-only metadata, batched 50 IDs per request (~1 quota unit each), so refreshing
+        ~500 videos costs ~10 units. Enables the view-velocity signal that otherwise shows N/A.
+        Returns the number of videos updated. Fails soft per batch."""
+        import sqlite3 as _sqlite
         init_db(db_path)
-        
+        conn = _sqlite.connect(db_path)
         try:
-            # 1. Fetch unique video IDs
+            cur = conn.cursor()
+            cur.execute("SELECT video_id FROM videos WHERE published_at IS NULL OR published_at = '';")
+            missing = [r[0] for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+        if not missing:
+            logger.info("backfill_video_metadata: no videos missing published_at. Nothing to do.")
+            return 0
+
+        logger.info(f"backfill_video_metadata: fetching publishedAt for {len(missing)} video(s)...")
+        updated = 0
+        for i in range(0, len(missing), 50):
+            batch = missing[i:i + 50]
+            try:
+                res = self.youtube.videos().list(id=",".join(batch), part="snippet").execute()
+            except HttpError as e:
+                logger.warning(f"backfill_video_metadata: videos.list failed for a batch ({e}). Skipping batch.")
+                continue
+            rows = [(item["snippet"].get("publishedAt"), item["id"]) for item in res.get("items", []) if item["snippet"].get("publishedAt")]
+            if rows:
+                conn = _sqlite.connect(db_path)
+                try:
+                    with conn:
+                        conn.executemany("UPDATE videos SET published_at = ? WHERE video_id = ?;", rows)
+                    updated += len(rows)
+                finally:
+                    conn.close()
+            logger.debug(f"backfill_video_metadata: updated {updated}/{len(missing)} so far...")
+
+        logger.info(f"backfill_video_metadata: backfilled publishedAt for {updated} video(s).")
+        return updated
+
+    def classify_stored_comments(self, db_path: str = "feedback_engine.db", max_classify_per_video: int = 200, inter_batch_delay: float = 4.0) -> int:
+        """
+        Loads every not-yet-classified comment across all videos in a single query (capped at
+        max_classify_per_video highest-liked comments per video), then runs the NLP classifier
+        engine over them in uniform batches, pacing every batch consistently regardless of which
+        video a comment came from. Already-classified comments (present in the `classifications`
+        table) are always excluded, so re-running this is cheap and never reclassifies duplicates.
+        """
+        logger.info(f"Initiating comment classification pass (max_classify_per_video={max_classify_per_video}) on database '{db_path}'...")
+        init_db(db_path)
+
+        try:
+            classifier = get_classifier()
+            from src.classifier import LLMClassifier
+            is_llm = isinstance(classifier, LLMClassifier)
+            batch_size = 100 if is_llm else 20
+            logger.info(f"Selected classifier: {classifier.__class__.__name__}. Using batch size: {batch_size}")
+
+            # Single global query: rank each video's comments by likes and cap per-video,
+            # while excluding anything that already has a saved classification.
             conn = sqlite3.connect(db_path)
             try:
                 cursor = conn.cursor()
-                cursor.execute("SELECT DISTINCT video_id FROM comments;")
-                video_ids = [row[0] for row in cursor.fetchall()]
-            finally:
-                conn.close()
-            
-            if not video_ids:
-                logger.warning("No comments found in database comments table to classify.")
-                return 0
-                
-            logger.info(f"Discovered comments for {len(video_ids)} video(s) in SQLite. Launching NLP engine...")
-            classifier = get_classifier()
-            
-            from src.classifier import LLMClassifier
-            batch_size = 100 if isinstance(classifier, LLMClassifier) else 20
-            logger.info(f"Selected classifier: {classifier.__class__.__name__}. Using batch size: {batch_size}")
-            
-            total_classified = 0
-            
-            for idx, vid_id in enumerate(video_ids, 1):
-                # 2. Fetch comments that haven't been classified yet for this video
-                conn = sqlite3.connect(db_path)
-                try:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        """
-                        SELECT c.comment_id, c.comment_text 
+                cursor.execute(
+                    """
+                    SELECT comment_id, comment_text FROM (
+                        SELECT c.comment_id AS comment_id, c.comment_text AS comment_text,
+                               ROW_NUMBER() OVER (PARTITION BY c.video_id ORDER BY c.like_count DESC) AS rn
                         FROM comments c
                         LEFT JOIN classifications cl ON c.comment_id = cl.comment_id
-                        WHERE c.video_id = ? AND cl.comment_id IS NULL
-                        ORDER BY c.like_count DESC 
-                        LIMIT ?;
-                        """,
-                        (vid_id, max_classify_per_video)
+                        WHERE cl.comment_id IS NULL
                     )
-                    rows = cursor.fetchall()
-                finally:
-                    conn.close()
-                    
-                if not rows:
-                    logger.debug(f"Video {vid_id} has no unclassified stored comments.")
-                    continue
-                    
-                comments_to_classify = [{"comment_id": r[0], "comment_text": r[1]} for r in rows]
-                logger.info(f"[{idx}/{len(video_ids)}] Processing top {len(comments_to_classify)} unclassified comments for video '{vid_id}'")
-                
-                # Batch process in groups
-                for j in range(0, len(comments_to_classify), batch_size):
-                    batch = comments_to_classify[j:j + batch_size]
-                    logger.debug(f"Classifying batch chunk [{j}-{j+len(batch)}] using the classification engine...")
-                    try:
-                        predictions = classifier.classify_batch(batch)
-                        saved = save_classifications(predictions, db_path)
-                        total_classified += saved
-                        
-                        # Add a small delay if using an LLM to prevent hitting rate limits (e.g. Gemini 15 RPM limit)
-                        if isinstance(classifier, LLMClassifier) and j + batch_size < len(comments_to_classify):
-                            logger.debug("Polite Rate-Limit Spacing: Sleeping 4 seconds to respect API RPM...")
-                            time.sleep(4.0)
-                    except Exception as e:
-                        logger.error(f"Failed to process classification batch: {e}", exc_info=True)
-                        
-            logger.info(f"Classification loop complete. Saved a total of {total_classified} predictions in classifications database.")
+                    WHERE rn <= ?;
+                    """,
+                    (max_classify_per_video,)
+                )
+                rows = cursor.fetchall()
+            finally:
+                conn.close()
+
+            if not rows:
+                logger.info("No unclassified comments found across any tracked video. Nothing to do.")
+                return 0
+
+            comments_to_classify = [{"comment_id": r[0], "comment_text": r[1]} for r in rows]
+            num_batches = -(-len(comments_to_classify) // batch_size)
+            logger.info(f"Found {len(comments_to_classify)} unclassified comments across all videos. Classifying in {num_batches} batch(es) of up to {batch_size}...")
+
+            total_classified = 0
+            for batch_num, j in enumerate(range(0, len(comments_to_classify), batch_size), 1):
+                batch = comments_to_classify[j:j + batch_size]
+                logger.info(f"[{batch_num}/{num_batches}] Classifying batch of {len(batch)} comments...")
+                try:
+                    predictions = classifier.classify_batch(batch)
+                    saved = save_classifications(predictions, db_path)
+                    total_classified += saved
+                except Exception as e:
+                    logger.error(f"Failed to process classification batch {batch_num}/{num_batches}: {e}", exc_info=True)
+
+                # Pace every batch consistently (not just within a single video) to respect API RPM limits.
+                if is_llm and batch_num < num_batches:
+                    logger.debug(f"Polite Rate-Limit Spacing: Sleeping {inter_batch_delay} seconds to respect API RPM...")
+                    time.sleep(inter_batch_delay)
+
+            logger.info(f"Classification pass complete. Saved a total of {total_classified} predictions in classifications database.")
             return total_classified
         except sqlite3.Error as e:
             logger.error(f"SQLite transaction error inside classify_stored_comments: {e}", exc_info=True)
             return 0
 
-    def run(self, channel_input: str, view_threshold: int = 500000, comment_limit: int = 500, db_path: str = "feedback_engine.db", classify: bool = False, max_classify: int = 200) -> int:
+    def run(self, channel_input: str, view_threshold: int = 500000, comment_limit: int = 500, db_path: str = "feedback_engine.db", classify: bool = False, max_classify: int = 200, role: str = "own", include_replies: bool = True) -> int:
         """
         Executes the entire extraction pipeline.
         If classify=True, automatically executes classification on the scraped dataset.
+        `role` tags the channel in the registry as 'own' (your channel) or 'competitor',
+        so downstream reporting can build cross-channel comparisons.
         """
-        logger.info(f"Pipeline orchestrator run started (channel={channel_input}, threshold={view_threshold}, limit={comment_limit}, db={db_path}, classify={classify})")
+        logger.info(f"Pipeline orchestrator run started (channel={channel_input}, threshold={view_threshold}, limit={comment_limit}, db={db_path}, classify={classify}, role={role})")
         try:
             # Step 1: Channel Resolution
             channel_id, channel_title = self.resolve_channel_id(channel_input)
             print(f"Starting extraction for channel: {channel_title} ({channel_id})")
-            
+            save_channel_info(channel_handle=channel_input, channel_id=channel_id, channel_title=channel_title, role=role, db_path=db_path)
+
             # Step 2: Get Uploads Playlist
             uploads_playlist_id = self.get_uploads_playlist_id(channel_id)
             
@@ -345,7 +400,22 @@ class YouTubeExtractionPipeline:
                 return 0
                 
             print(f"Found {len(high_performing)} high-performing videos. Commencing transcript and comment scraping...")
-            
+
+            # Step 4b: Save video metadata (view_count, published_at) for view-outperformance/velocity scoring
+            scraped_at = datetime.now(timezone.utc).isoformat()
+            save_videos([
+                {
+                    "video_id": v["video_id"],
+                    "channel_handle": channel_input,
+                    "video_title": v["video_title"],
+                    "video_url": v["video_url"],
+                    "view_count": v["view_count"],
+                    "published_at": v.get("published_at"),
+                    "scraped_at": scraped_at
+                }
+                for v in high_performing
+            ], db_path)
+
             # Step 5 & 6: Scrape & Save transcripts and comments
             total_comments_saved = 0
             for idx, video in enumerate(high_performing, 1):
@@ -371,12 +441,12 @@ class YouTubeExtractionPipeline:
                     # Save empty transcript to satisfy schema and indicate attempt completed
                     save_transcript(video["video_id"], "", db_path)
                 
-                # B. Scrape & Save comments
-                comments_list = self.scrape_comments_for_video(video["video_id"], limit=comment_limit)
+                # B. Scrape & Save comments (+ inline replies, tagged with parent_comment_id)
+                comments_list = self.scrape_comments_for_video(video["video_id"], limit=comment_limit, include_replies=include_replies)
                 if not comments_list:
                     logger.debug(f"No comments gathered for video '{video['video_id']}'. Skipping DB insert.")
                     continue
-                    
+
                 db_records = []
                 for c in comments_list:
                     db_records.append({
@@ -387,7 +457,8 @@ class YouTubeExtractionPipeline:
                         "comment_id": c["comment_id"],
                         "comment_text": c["comment_text"],
                         "like_count": c["like_count"],
-                        "channel_handle": channel_input
+                        "channel_handle": channel_input,
+                        "parent_comment_id": c.get("parent_comment_id")
                     })
                     
                 saved = save_comments(db_records, db_path)

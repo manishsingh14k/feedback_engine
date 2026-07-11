@@ -54,7 +54,13 @@ def main() -> None:
     # Extraction parameters
     parser.add_argument(
         "-c", "--channel",
-        help="YouTube channel handle (e.g., '@MrBeast') or 24-character Channel ID (starts with 'UC')"
+        help="YouTube channel handle (e.g., '@MrBeast') or 24-character Channel ID (starts with 'UC') for YOUR channel"
+    )
+    parser.add_argument(
+        "--competitors",
+        nargs="+",
+        default=[],
+        help="Competitor channel handles/IDs to track for the multi-channel feedback report (space-separated)"
     )
     parser.add_argument(
         "-t", "--threshold",
@@ -88,11 +94,26 @@ def main() -> None:
         help="Generate executive strategy report. Can specify target output path (defaults to 'report.md' if flag passed)"
     )
     parser.add_argument(
-        "--insights-path",
-        default="video_insights.md",
-        help="Path to save the video insights report mapping requests and sentiments"
+        "--multichannel-path",
+        default="multichannel_feedback_report.md",
+        help="Path to save the multi-channel feedback report (your channel + tracked competitors)"
     )
-    
+    parser.add_argument(
+        "--angle",
+        default=None,
+        help="Free-text description of your intended channel niche/angle, used to weigh topic relevance in the report"
+    )
+    parser.add_argument(
+        "--no-replies",
+        action="store_true",
+        help="Skip scraping inline comment replies (scrapes top-level comments only)"
+    )
+    parser.add_argument(
+        "--no-external-signals",
+        action="store_true",
+        help="Skip fetching YouTube autocomplete / Google Trends / YouTube search saturation signals before reporting"
+    )
+
     # Configuration parameters
     parser.add_argument(
         "-d", "--db",
@@ -125,6 +146,8 @@ def main() -> None:
     if args.channel:
         print(f"Action:          Scrape Channel Comments")
         print(f"Target Channel:  {args.channel}")
+        if args.competitors:
+            print(f"Competitors:     {', '.join(args.competitors)}")
         print(f"View Threshold:  {args.threshold:,} views")
         print(f"Comment Limit:   {args.limit} comments/video")
     if args.classify:
@@ -151,9 +174,22 @@ def main() -> None:
             comment_limit=args.limit,
             db_path=args.db,
             classify=args.classify,
-            max_classify=args.max_classify
-
+            max_classify=args.max_classify,
+            role="own",
+            include_replies=not args.no_replies
         )
+        for competitor in args.competitors:
+            print(f"\nStarting data extraction pipeline for competitor ({competitor})...")
+            pipeline.run(
+                channel_input=competitor,
+                view_threshold=args.threshold,
+                comment_limit=args.limit,
+                db_path=args.db,
+                classify=args.classify,
+                max_classify=args.max_classify,
+                role="competitor",
+                include_replies=not args.no_replies
+            )
     # 2. Independent Classification Loop
     elif args.classify:
         pipeline = YouTubeExtractionPipeline(api_key="MOCK") # API key not needed for local database classification
@@ -177,11 +213,13 @@ def main() -> None:
             except Exception:
                 pass
                 
-        engine = ReportingEngine(db_path=args.db)
+        engine = ReportingEngine(db_path=args.db, channel_angle=args.angle)
         engine.generate_report(
-            channel_name=channel_name, 
+            channel_name=channel_name,
             report_path=args.summarize,
-            insights_path=args.insights_path
+            multichannel_report_path=args.multichannel_path,
+            own_channel_handle=args.channel,
+            fetch_external_signals=not args.no_external_signals
         )
 
 if __name__ == "__main__":

@@ -26,10 +26,17 @@ def run_interactive_wizard():
     print_header("YouTube Feedback Engine - Wizard")
     
     # 1. Get Channel Handle
-    channel = input(f"{BOLD}Enter YouTube Channel Handle or ID (e.g., @MrBeast):{RESET} ").strip()
+    channel = input(f"{BOLD}Enter YOUR YouTube Channel Handle or ID (e.g., @MrBeast):{RESET} ").strip()
     if not channel:
         print(f"{RED}Error: Channel handle/ID cannot be empty.{RESET}")
         return
+
+    # 1b. Get optional competitor channels to track
+    competitors_str = input(f"{BOLD}Enter competitor channel handles/IDs to track, comma-separated (optional):{RESET} ").strip()
+    competitors = [c.strip() for c in competitors_str.split(",") if c.strip()] if competitors_str else []
+
+    # 1c. Get optional channel angle/niche description
+    channel_angle = input(f"{BOLD}Describe your intended channel niche/angle (optional):{RESET} ").strip() or None
 
     # 2. Get View Count Threshold
     threshold_str = input(f"{BOLD}Enter View Count Threshold to filter high-performing videos [500000]:{RESET} ").strip()
@@ -57,10 +64,12 @@ def run_interactive_wizard():
 
     db_path = "feedback_engine.db"
     report_path = "report.md"
+    multichannel_report_path = "multichannel_feedback_report.md"
 
     # Print summary of tasks
     print_header("Pipeline Configuration")
     print(f"  {BOLD}Channel:{RESET}           {channel}")
+    print(f"  {BOLD}Competitors:{RESET}       {', '.join(competitors) if competitors else '(none tracked)'}")
     print(f"  {BOLD}View Threshold:{RESET}    {threshold:,} views")
     print(f"  {BOLD}Scrape Limit:{RESET}      {limit} comments per video")
     print(f"  {BOLD}Run Classifier:{RESET}    {'Yes' if classify else 'No'}")
@@ -85,12 +94,25 @@ def run_interactive_wizard():
             comment_limit=limit,
             db_path=db_path,
             classify=classify,
-            max_classify=limit
+            max_classify=limit,
+            role="own"
         )
+
+        for competitor in competitors:
+            print(f"\n{YELLOW}Scraping competitor channel: {competitor}...{RESET}")
+            total_comments += pipeline.run(
+                channel_input=competitor,
+                view_threshold=threshold,
+                comment_limit=limit,
+                db_path=db_path,
+                classify=classify,
+                max_classify=limit,
+                role="competitor"
+            )
 
         # Run Independent Report Generation
         if summarize and total_comments > 0:
-            print(f"\n{YELLOW}Generating executive strategy report...{RESET}")
+            print(f"\n{YELLOW}Generating executive strategy and multi-channel feedback reports...{RESET}")
             # Try to resolve channel name for report
             channel_name = channel
             try:
@@ -99,11 +121,17 @@ def run_interactive_wizard():
                     channel_name = resolved_name
             except Exception:
                 pass
-            
-            engine = ReportingEngine(db_path=db_path)
-            engine.generate_report(channel_name=channel_name, report_path=report_path)
+
+            engine = ReportingEngine(db_path=db_path, channel_angle=channel_angle)
+            engine.generate_report(
+                channel_name=channel_name,
+                report_path=report_path,
+                multichannel_report_path=multichannel_report_path,
+                own_channel_handle=channel
+            )
             print(f"{GREEN}{BOLD}Pipeline execution completed successfully!{RESET}")
             print(f"Strategic report generated at: {GREEN}{os.path.abspath(report_path)}{RESET}")
+            print(f"Multi-channel feedback report generated at: {GREEN}{os.path.abspath(multichannel_report_path)}{RESET}")
         elif total_comments == 0:
             print(f"{YELLOW}No comments scraped. Report generation skipped.{RESET}")
         else:

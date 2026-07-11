@@ -24,8 +24,8 @@ The **YouTube Feedback Engine** is a Python-based CLI tool that automates the pr
 - **Strategic Reporting**: Generates detailed Markdown reports with:
   - Sentiment distribution analysis
   - Topic clustering
-  - Outperforming video insights
   - Actionable content strategy recommendations
+- **Multi-Channel Competitor Tracking**: Track your channel alongside competitor channels and generate a cross-channel feedback report with whitespace maps, per-competitor sentiment benchmarks, niche-wide issue detection, and a content opportunity matrix
 - **Robust Error Handling**: Graceful degradation and automatic retries for API issues
 - **Flexible CLI**: Modular command-line interface with detailed logging
 

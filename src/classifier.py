@@ -259,9 +259,12 @@ class LLMClassifier(BaseClassifier):
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json"
         }
+        # Scale max_tokens with batch size so larger batches don't get silently truncated
+        # mid-JSON (Claude 3.5 Haiku caps at 8192 output tokens).
+        max_tokens = min(8192, 300 + len(comments) * 60)
         payload = {
             "model": "claude-3-5-haiku-20241022",
-            "max_tokens": 4000,
+            "max_tokens": max_tokens,
             "messages": [
                 {"role": "user", "content": prompt}
             ],
